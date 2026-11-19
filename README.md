@@ -1,386 +1,176 @@
-# YouTube Shorts & Instagram Reels MCP Server
+# YouTube Shorts & Instagram Reels Upload Server (MCP)
 
-A Model Context Protocol (MCP) compatible FastAPI server that enables automated posting of videos to YouTube Shorts and Instagram Reels.
+A small FastAPI service that publishes a video to YouTube Shorts or Instagram Reels from a single API call, with the same upload logic also registered as MCP (Model Context Protocol) tools for AI agents.
 
-## Features
+## Overview
 
-- 🎬 **YouTube Shorts Upload**: Automatic detection and upload of short-form videos to YouTube
-- 📱 **Instagram Reels Upload**: Direct upload to Instagram Reels with caption support
-- 🔐 **OAuth 2.0 Authentication**: Secure authentication for both platforms
-- 🛡️ **File Validation**: Comprehensive file type and size validation
-- 🔄 **Token Refresh**: Automatic OAuth token refresh for YouTube
-- 🎯 **MCP Compatible**: Full MCP tool integration for seamless automation
-- ⚡ **Async Operations**: High-performance async file handling
-- 📏 **Video Processing**: Automatic video duration detection using ffprobe
+Posting the same short-form video to several platforms usually means opening each app and uploading by hand. This project wraps the YouTube Data API v3 and the Instagram Graph API behind two simple HTTP endpoints, so that a script, an automation pipeline or an AI agent can post a clip by sending the file and its metadata.
 
-## Quick Start
+It is a personal prototype built in a single file ([`main.py`](main.py)). The YouTube path is complete; the Instagram path depends on a public file host that is not implemented yet (see [Limitations](#limitations-and-roadmap)).
 
-1. **Install dependencies**:
+## Key features
+
+- **YouTube upload**: `POST /upload/youtube` uploads a video with title, description and tags through the YouTube Data API v3 (resumable upload, public privacy status, category 22).
+- **Automatic Shorts tagging**: the video duration is read with `ffprobe`; clips shorter than 60 seconds get `#Shorts` appended to the description.
+- **OAuth token refresh**: YouTube credentials are rebuilt from the stored access and refresh tokens and refreshed before each upload.
+- **Instagram Reels flow**: `POST /upload/instagram` implements the Graph API sequence (create `REELS` media container, publish it, fetch the permalink). It can discover the Instagram account ID from `/me/accounts` when `INSTAGRAM_USER_ID` is not set.
+- **File validation**: extension allow-list and maximum size, both configurable through environment variables.
+- **MCP tools**: `post_to_youtube` and `post_to_instagram` are registered with [FastMCP](https://github.com/jlowin/fastmcp) and accept a local file path instead of an upload.
+- **Health check**: `GET /health`.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Client["HTTP client / script"] -->|"multipart upload"| API["FastAPI app (main.py)"]
+    Agent["AI agent"] -.->|"MCP tool call"| MCP["FastMCP tools"]
+    API --> Val["Validation + temp file"]
+    MCP --> YT
+    MCP --> IG
+    Val --> YT["upload_to_youtube"]
+    Val --> IG["upload_to_instagram"]
+    YT --> FF["ffprobe (duration)"]
+    YT -->|"OAuth 2.0"| YTAPI["YouTube Data API v3"]
+    IG --> Host["Public file host (placeholder)"]
+    IG -->|"access token"| IGAPI["Instagram Graph API v18.0"]
+```
+
+| Component | Role |
+|---|---|
+| FastAPI app | Exposes the REST endpoints, CORS, request validation and temporary file handling. |
+| FastMCP tools | Wrap the same upload functions for agent use; they take a path to a video already on disk. |
+| `upload_to_youtube` | Refreshes OAuth credentials, detects Shorts via `ffprobe`, uploads with `google-api-python-client`. |
+| `upload_to_instagram` | Gets a public URL for the video, creates and publishes a Reels container with `httpx`, then reads the permalink. |
+| File host | Instagram fetches videos from a public URL. The code tries an optional `file_hosting` module and otherwise returns a placeholder URL. |
+
+## How it works
+
+1. The client sends `multipart/form-data` with the video and metadata.
+2. `validate_file` checks the extension against `ALLOWED_VIDEO_EXTENSIONS` and the size against `MAX_FILE_SIZE_MB` (HTTP 400 or 413 on failure).
+3. The file is written to a temporary directory with `aiofiles`.
+4. **YouTube**: credentials are refreshed, `ffprobe` measures the duration (falling back to an estimate if `ffprobe` is missing), `#Shorts` is added for clips under 60 s, and `videos().insert` uploads the file. The response contains the video ID and watch URL.
+5. **Instagram**: the video URL is obtained from the file host, a `REELS` container is created at `/{user_id}/media`, the service waits briefly, publishes via `/{user_id}/media_publish` and fetches the permalink.
+6. The temporary file is deleted and a JSON result is returned. Errors from the platforms are returned as `{"success": false, "error": "..."}`.
+
+## Tech stack
+
+| Layer | Technologies |
+|---|---|
+| Language | Python 3 |
+| Web framework | FastAPI, Uvicorn, python-multipart |
+| Agent interface | FastMCP |
+| YouTube | google-api-python-client, google-auth, google-auth-oauthlib |
+| Instagram | httpx (Graph API v18.0) |
+| Utilities | python-dotenv, aiofiles, pydantic, ffprobe (FFmpeg, optional) |
+
+## Project structure
+
+```text
+mcp/
+├── main.py               # FastAPI app, upload logic, MCP tool registration
+├── requirements.txt      # Python dependencies
+├── .env.example          # Configuration template
+├── test_basic.py         # Smoke tests against a running server (health, validation)
+└── test_real_upload.py   # Manual end-to-end upload test with a real video file
+```
+
+## Getting started
+
+### Prerequisites
+
+- Python 3.9 or newer
+- FFmpeg (for `ffprobe`) on your `PATH`, recommended for accurate Shorts detection
+- A Google Cloud project with **YouTube Data API v3** enabled and OAuth 2.0 credentials with the `youtube.upload` scope
+- For Instagram: a Meta developer app with the Instagram Graph API and an Instagram Business or Creator account linked to a Facebook Page
+
+### Installation
+
 ```bash
+git clone https://github.com/suriyaprakash-25/mcp.git
+cd mcp
+python -m venv venv
+source venv/bin/activate        # Windows: venv\Scripts\activate
 pip install -r requirements.txt
+cp .env.example .env            # then fill in your own credentials
 ```
 
-2. **Configure credentials**:
-```bash
-cp .env.example .env
-# Edit .env with your API credentials (see setup sections below)
-```
+### Environment variables
 
-3. **Start the server**:
+Variables read by [`main.py`](main.py):
+
+| Variable | Purpose |
+|---|---|
+| `YOUTUBE_CLIENT_ID`, `YOUTUBE_CLIENT_SECRET` | Google OAuth client |
+| `YOUTUBE_ACCESS_TOKEN`, `YOUTUBE_REFRESH_TOKEN` | OAuth tokens with the `youtube.upload` scope (for example from the OAuth 2.0 Playground) |
+| `INSTAGRAM_ACCESS_TOKEN`, `INSTAGRAM_APP_ID` | Graph API credentials (required for Instagram) |
+| `INSTAGRAM_USER_ID` | Instagram account ID (optional; discovered from `/me/accounts` if empty) |
+| `HOST`, `PORT` | Bind address (default `0.0.0.0:8000`) |
+| `DEBUG` | `true` runs Uvicorn with auto-reload |
+| `LOG_LEVEL` | Python logging level (default `INFO`) |
+| `MAX_FILE_SIZE_MB` | Upload size limit (default `100`) |
+| `ALLOWED_VIDEO_EXTENSIONS` | Comma-separated extension allow-list |
+
+[`.env.example`](.env.example) also lists AWS S3, Cloudinary, custom host, rate-limit and CORS settings. These are placeholders for planned features and are not read by the current code.
+
+### Run
+
 ```bash
 python main.py
 ```
 
-4. **Test the API**:
-- Visit http://localhost:8000/docs for interactive API documentation
-- Use the `/upload/youtube` and `/upload/instagram` endpoints
-- Access MCP tools at http://localhost:8000/mcp
+Interactive API docs are then available at `http://localhost:8000/docs`.
 
-## API Endpoints
+### Tests
 
-### Upload to YouTube Shorts
-```http
-POST /upload/youtube
-Content-Type: multipart/form-data
+Both scripts call a running server over HTTP, so start the server first.
 
-file: <video_file>
-title: "My Amazing Short"
-description: "Check out this cool video!"
-tags: "shorts,viral,amazing"
-```
-
-**Response**:
-```json
-{
-  "success": true,
-  "video_id": "dQw4w9WgXcQ",
-  "watch_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-}
-```
-
-### Upload to Instagram Reels
-```http
-POST /upload/instagram
-Content-Type: multipart/form-data
-
-file: <video_file>
-caption: "Check out my new reel! #viral #reels"
-```
-
-**Response**:
-```json
-{
-  "success": true,
-  "reel_id": "17841234567890123",
-  "permalink": "https://www.instagram.com/reel/ABC123def456/"
-}
-```
-
-## MCP Tool Usage
-
-The server exposes two MCP tools for programmatic access:
-
-### post_to_youtube
-```python
-await post_to_youtube(
-    title="My Video Title",
-    description="Video description",
-    tags=["tag1", "tag2", "tag3"],
-    video_path="/path/to/video.mp4"
-)
-```
-
-### post_to_instagram
-```python
-await post_to_instagram(
-    caption="My reel caption #hashtag",
-    video_path="/path/to/video.mp4"
-)
-```
-
-## Prerequisites & Setup
-
-### YouTube API Setup
-
-1. **Google Cloud Console**:
-   - Go to [Google Cloud Console](https://console.cloud.google.com/)
-   - Create a new project or select existing one
-   - Enable YouTube Data API v3 in the API Library
-   - Create OAuth 2.0 credentials (Desktop application)
-
-2. **Get OAuth Tokens**:
-   - Use [Google OAuth 2.0 Playground](https://developers.google.com/oauthplayground/)
-   - Configure with your Client ID and Secret
-   - Select `https://www.googleapis.com/auth/youtube.upload` scope
-   - Complete OAuth flow and get access_token + refresh_token
-
-### Instagram API Setup
-
-1. **Facebook Developer Account**:
-   - Go to [Facebook Developers](https://developers.facebook.com/)
-   - Create a new app (Business type)
-   - Add Instagram Graph API product
-
-2. **Instagram Business Account**:
-   - Connect your Instagram Business/Creator account to a Facebook Page
-   - Generate access token with proper permissions
-   - Get your Instagram User ID
-
-3. **File Hosting** (Required):
-   - Instagram requires publicly accessible video URLs
-   - Configure AWS S3, Cloudinary, or custom hosting in .env
-   - Videos are temporarily uploaded to hosting service before Instagram API call
-
-## Configuration
-
-### Environment Variables
-
-Copy `.env.example` to `.env` and configure:
-
-```env
-# YouTube API Credentials
-YOUTUBE_CLIENT_ID=your_client_id.apps.googleusercontent.com
-YOUTUBE_CLIENT_SECRET=GOCSPX-your_client_secret
-YOUTUBE_ACCESS_TOKEN=ya29.your_access_token
-YOUTUBE_REFRESH_TOKEN=1//your_refresh_token
-
-# Instagram API Credentials
-INSTAGRAM_ACCESS_TOKEN=IGAAyour_instagram_token
-INSTAGRAM_APP_ID=your_app_id
-INSTAGRAM_APP_SECRET=your_app_secret
-INSTAGRAM_USER_ID=your_user_id
-
-# Server Configuration
-HOST=0.0.0.0
-PORT=8000
-DEBUG=False
-
-# File Upload Configuration
-MAX_FILE_SIZE_MB=100
-ALLOWED_VIDEO_EXTENSIONS=mp4,mov,avi,mkv,webm
-```
-
-## File Requirements
-
-### Supported Formats
-- **Video**: MP4, MOV, AVI, MKV, WebM
-- **Max Size**: 100MB (configurable)
-- **Duration**: Recommended under 60 seconds for optimal Shorts detection
-
-### YouTube Shorts Criteria
-- Videos under 60 seconds are automatically tagged as Shorts
-- Vertical or square aspect ratios work best
-- Resolution: 1080x1920 (9:16) recommended
-
-### Instagram Reels Criteria
-- Duration: 3-90 seconds
-- Aspect ratio: 9:16 (vertical) recommended
-- Resolution: 1080x1920 recommended
-
-## Testing
-
-### Test the Server
 ```bash
-# Test health endpoint
+python test_basic.py        # health check, file-type rejection, upload error paths
+python test_real_upload.py  # real upload; set VIDEO_FILE in the script to a local video
+```
+
+## API usage
+
+```bash
+# Health
 curl http://localhost:8000/health
 
-# Test YouTube upload
-curl -X POST "http://localhost:8000/upload/youtube" \
-  -F "file=@test_video.mp4" \
-  -F "title=Test Video" \
-  -F "description=Test Description" \
-  -F "tags=test,api"
+# YouTube Shorts
+curl -X POST http://localhost:8000/upload/youtube \
+  -F "file=@clip.mp4" \
+  -F "title=My first Short" \
+  -F "description=Uploaded through the API" \
+  -F "tags=shorts,demo"
 
-# Test Instagram upload
-curl -X POST "http://localhost:8000/upload/instagram" \
-  -F "file=@test_video.mp4" \
-  -F "caption=Test reel #test"
+# Instagram Reels
+curl -X POST http://localhost:8000/upload/instagram \
+  -F "file=@clip.mp4" \
+  -F "caption=New reel #demo"
 ```
 
-### Run Test Suite
-```bash
-python test_server.py
-```
-
-## Error Handling
-
-The server provides detailed error responses:
+Response shapes (from the Pydantic models in `main.py`):
 
 ```json
-{
-  "success": false,
-  "error": "File too large. Maximum size is 100MB"
-}
+{ "success": true, "video_id": "<id>", "watch_url": "https://www.youtube.com/watch?v=<id>" }
+{ "success": true, "reel_id": "<id>", "permalink": "https://www.instagram.com/..." }
+{ "success": false, "error": "YouTube API error: ..." }
 ```
 
-Common error scenarios:
-- Invalid file format
-- File too large
-- Authentication failures
-- API rate limits
-- Network timeouts
+MCP tools (same logic, local file path instead of upload):
 
-## Troubleshooting
-
-### Common Issues
-
-1. **YouTube Authentication Errors**
-   - Verify OAuth credentials are correct
-   - Check if access token has expired (auto-refreshed)
-   - Ensure YouTube Data API v3 is enabled
-
-2. **Instagram Upload Failures**
-   - Verify Instagram Business/Creator account is linked
-   - Check access token permissions
-   - Ensure video meets Instagram requirements
-   - Configure file hosting (AWS S3, Cloudinary, etc.)
-
-3. **File Upload Issues**
-   - Check file size limits
-   - Verify file format is supported
-   - Ensure sufficient disk space for temporary files
-
-### Logs and Debugging
-
-Enable debug mode for detailed logging:
-```bash
-DEBUG=True python main.py
+```python
+post_to_youtube(title: str, description: str, tags: list[str], video_path: str)
+post_to_instagram(caption: str, video_path: str)
 ```
 
-## Security Considerations
+## Limitations and roadmap
 
-- Store credentials in environment variables, never in code
-- Use HTTPS in production
-- Implement rate limiting
-- Validate all file uploads
-- Monitor API usage quotas
+- **Instagram needs a real file host.** `upload_file_to_temporary_host` imports an optional `file_hosting` module that is not in the repository, so it falls back to a placeholder URL and Instagram will reject the container. Implementing S3 or Cloudinary upload (the variables are already in `.env.example`) is the next step.
+- **MCP transport.** The tools are registered with FastMCP, but the code only tries `mcp.mount(app)` and logs a warning if that is not supported by the installed FastMCP version. There is no standalone `mcp.run()` entry point, so exposing the tools to an MCP client may need a small change depending on the FastMCP version.
+- Uploads are always `public`; there is no privacy or scheduling option.
+- Rate limiting and configurable CORS origins are not implemented (CORS currently allows all origins).
+- Tests are manual scripts against a live server, not an automated test suite.
 
-## License
+## Author
 
-MIT License - see LICENSE file for details.
-
-## File Requirements
-
-### Supported Formats
-- **Video**: MP4, MOV, AVI, MKV, WebM
-- **Max Size**: 100MB (configurable)
-- **Duration**: Recommended under 60 seconds for optimal Shorts detection
-
-### YouTube Shorts Criteria
-- Videos under 60 seconds are automatically tagged as Shorts
-- Vertical or square aspect ratios work best
-- Resolution: 1080x1920 (9:16) recommended
-
-### Instagram Reels Criteria
-- Duration: 15-90 seconds
-- Aspect ratio: 9:16 (vertical) recommended
-- Resolution: 1080x1920 recommended
-
-## Configuration
-
-Environment variables can be customized:
-
-```env
-# Server Configuration
-HOST=0.0.0.0
-PORT=8000
-DEBUG=False
-
-# File Upload Configuration
-MAX_FILE_SIZE_MB=100
-ALLOWED_VIDEO_EXTENSIONS=mp4,mov,avi,mkv,webm
-
-# API Rate Limiting
-RATE_LIMIT_REQUESTS_PER_MINUTE=60
-```
-
-## Error Handling
-
-The server provides detailed error responses:
-
-```json
-{
-  "success": false,
-  "error": "File too large. Maximum size is 100MB"
-}
-```
-
-Common error scenarios:
-- Invalid file format
-- File too large
-- Authentication failures
-- API rate limits
-- Network timeouts
-
-## Security Considerations
-
-- Store credentials in environment variables, never in code
-- Use HTTPS in production
-- Implement rate limiting
-- Validate all file uploads
-- Monitor API usage quotas
-
-## Development
-
-### Running in Development Mode
-```bash
-DEBUG=True python main.py
-```
-
-### Testing the API
-```bash
-# Test health endpoint
-curl http://localhost:8000/health
-
-# Test YouTube upload
-curl -X POST "http://localhost:8000/upload/youtube" \
-  -F "file=@test_video.mp4" \
-  -F "title=Test Video" \
-  -F "description=Test Description" \
-  -F "tags=test,api"
-```
-
-## Troubleshooting
-
-### Common Issues
-
-1. **YouTube Authentication Errors**
-   - Verify OAuth credentials are correct
-   - Check if access token has expired
-   - Ensure YouTube Data API v3 is enabled
-
-2. **Instagram Upload Failures**
-   - Verify Instagram Business/Creator account is linked
-   - Check access token permissions
-   - Ensure video meets Instagram requirements
-
-3. **File Upload Issues**
-   - Check file size limits
-   - Verify file format is supported
-   - Ensure sufficient disk space for temporary files
-
-### Logs and Debugging
-
-Enable debug mode for detailed logging:
-```bash
-DEBUG=True python main.py
-```
-
-## License
-
-MIT License - see LICENSE file for details.
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Add tests
-5. Submit a pull request
-
-## Support
-
-For issues and questions:
-- Check the troubleshooting section
-- Review API documentation
-- Open an issue on GitHub
+Built by [Suriyaprakash](https://github.com/suriyaprakash-25)
