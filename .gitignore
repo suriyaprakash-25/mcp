@@ -1,5 +1,4 @@
 # Environment variables (contains sensitive API keys)
-.env
 
 # Python
 __pycache__/
@@ -32,7 +31,6 @@ env.bak/
 venv.bak/
 
 # IDE
-.vscode/
 .idea/
 *.swp
 *.swo
@@ -68,3 +66,5 @@ Thumbs.db
 credentials.json
 token.json
 client_secret*.json
+config.bat
+node_modules

@@ -227,6 +227,8 @@ async def upload_file_to_temporary_host(file_path: str) -> str:
         # Try to use file hosting manager if available
         try:
             from file_hosting import file_hosting_manager
+import utils.transport
+import utils.session
             if file_hosting_manager.is_configured():
                 return await file_hosting_manager.upload_file(file_path)
         except ImportError:
