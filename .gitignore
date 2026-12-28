@@ -66,5 +66,9 @@ Thumbs.db
 credentials.json
 token.json
 client_secret*.json
-config.bat
 node_modules
+
+# environment files
+.env
+.env.*
+!.env.example
